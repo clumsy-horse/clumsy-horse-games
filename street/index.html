@@ -93,9 +93,21 @@ async function geocode(q){
   if(!j.length)return null;
   const a=j[0];return{lat:+a.lat,lon:+a.lon,road:(a.address&&a.address.road)||a.name||'',label:a.display_name};
 }
-async function streets(lat,lon){
+// The main Overpass server is often at capacity. Ask it first; if it hasn't answered in 6 s, also ask a mirror,
+// and use whichever returns real street data first. The slower request is cancelled.
+const OVERPASS=['https://overpass-api.de/api/interpreter','https://maps.mail.ru/osm/tools/overpass/api/interpreter'];
+async function streets(lat,lon,onSlow){
   const q=`[out:json][timeout:25];way(around:650,${lat},${lon})[highway~"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|pedestrian)$"];(._;>;);out body;`;
-  return getJSON('https://overpass-api.de/api/interpreter',{method:'POST',body:'data='+encodeURIComponent(q),headers:{'Content-Type':'application/x-www-form-urlencoded'}},30000);
+  const ctls=[];let done=false;
+  const ask=url=>{const ctl=new AbortController();ctls.push(ctl);const id=setTimeout(()=>ctl.abort(),35000);
+    return fetch(url,{method:'POST',body:'data='+encodeURIComponent(q),headers:{'Content-Type':'application/x-www-form-urlencoded'},signal:ctl.signal})
+      .then(r=>r.json()).then(j=>{if(!j||!Array.isArray(j.elements))throw new Error('busy');return j}).finally(()=>clearTimeout(id))};
+  return new Promise((res,rej)=>{let pending=2,backup=null;
+    const win=j=>{if(done)return;done=true;clearTimeout(backup);ctls.forEach(c=>c.abort());res(j)};
+    const lose=()=>{if(--pending===0&&!done)rej(new Error('map servers busy'))};
+    const startBackup=()=>{if(done||backup===-1)return;clearTimeout(backup);backup=-1;onSlow&&onSlow();ask(OVERPASS[1]).then(win,lose)};
+    ask(OVERPASS[0]).then(win,()=>{lose();startBackup()});
+    backup=setTimeout(startBackup,6000)});
 }
 async function weather(lat,lon){
   return getJSON(`https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current=temperature_2m,weather_code,is_day,cloud_cover,precipitation,wind_speed_10m&temperature_unit=fahrenheit&wind_speed_unit=mph&timezone=auto`,{},12000);
@@ -399,8 +411,8 @@ $('#form').addEventListener('submit',async e=>{
     const g=await geocode(street);
     if(!g){show('start');$('#err').textContent='Couldn’t find that street. Try adding the town, state or country.';return}
     say('Reading the streets around it…');
-    let geo=null;try{geo=buildGeo(await streets(g.lat,g.lon),g.lat,g.lon,g.road||street.split(',')[0])}catch(x){}
-    if(!geo)geo=fakeGeo(g.road||street.split(',')[0],hash(street));
+    let geo=null;try{geo=buildGeo(await streets(g.lat,g.lon,()=>say('The map server is busy. Asking another…')),g.lat,g.lon,g.road||street.split(',')[0])}catch(x){}
+    if(!geo){show('start');$('#err').textContent='The map servers are too busy to read your streets right now. Try again in a minute.';return}
     say('Looking up the sky there…');
     let wx=null;try{wx=await weather(g.lat,g.lon)}catch(x){}
     last=compose({geo,lat:g.lat,lon:g.lon,year,wx,street});
