@@ -388,7 +388,7 @@ function drawNow(p,a,now){
   // card
   const local=new Date(Date.now()+p.off*1000).toLocaleTimeString('en-US',{hour:'numeric',minute:'2-digit',timeZone:'UTC'});
   const c=p.cur;const wxText=c?`${Math.round(c.temperature_2m)}°F · ${wxWord(c.weather_code)}`:'weather unavailable';
-  const bw=Math.min(W-32,360),bx=W/2-bw/2,by=horizonY()-150;cx.fillStyle='#fbf8f2';cx.strokeStyle=INK;cx.lineWidth=2;cx.fillRect(bx,by,bw,76);cx.strokeRect(bx,by,bw,76);
+  const bw=Math.min(W-32,Math.max(360,170+p.geo.name.length*11)),bx=W/2-bw/2,by=horizonY()-150;cx.fillStyle='#fbf8f2';cx.strokeStyle=INK;cx.lineWidth=2;cx.fillRect(bx,by,bw,76);cx.strokeRect(bx,by,bw,76);
   cx.fillStyle=INK;cx.textAlign='left';cx.font='italic 22px Georgia, serif';cx.fillText('Right now on '+p.geo.name,bx+16,by+32,bw-32);
   cx.font='14px ui-monospace, Menlo, monospace';cx.fillText(local+' · '+wxText,bx+16,by+58,bw-32);cx.globalAlpha=1;
 }
