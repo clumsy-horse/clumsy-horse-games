@@ -1,0 +1,419 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Your street, played</title>
+<meta name="description" content="Give it the street you grew up on and a year. It plays it back to you.">
+<meta name="robots" content="noindex">
+<style>
+:root{--paper:#f2ede3;--ink:#1d1b18;--red:#d42f1e;--muted:#6f675d;--card:#fbf8f2}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--paper);color:var(--ink);font-family:ui-monospace,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace;overflow:hidden}
+button,input{font:inherit;color:inherit}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+header{position:fixed;left:16px;right:16px;top:12px;display:flex;justify-content:space-between;gap:12px;font-size:12px;letter-spacing:.12em;text-transform:uppercase;z-index:3;pointer-events:none}
+header b{color:var(--red)}
+header button{pointer-events:auto;background:none;border:0;cursor:pointer;letter-spacing:.12em;text-transform:uppercase;font-size:12px;padding:0}
+.over{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;padding:20px;z-index:2}
+.card{background:var(--card);border:2px solid var(--ink);padding:26px 26px 22px;width:min(100%,440px);box-shadow:6px 6px 0 var(--ink)}
+h1{font-family:Georgia,"Times New Roman",serif;font-style:italic;font-weight:normal;font-size:38px;line-height:1.05;margin:0 0 6px}
+.lede{font-family:Georgia,"Times New Roman",serif;font-size:17px;line-height:1.45;margin:0 0 18px}
+label{display:block;font-size:12px;letter-spacing:.1em;text-transform:uppercase;margin:14px 0 6px}
+input{width:100%;font-size:17px;padding:10px 12px;border:1.5px solid var(--ink);background:#fff;border-radius:0}
+input:focus,button:focus-visible{outline:3px solid var(--red);outline-offset:2px}
+.go{margin-top:20px;width:100%;background:var(--red);color:#fff;border:0;padding:13px;font-size:15px;letter-spacing:.1em;text-transform:uppercase;cursor:pointer}
+.go.alt{background:none;color:var(--ink);border:1.5px solid var(--ink)}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.small{font-size:11px;line-height:1.5;color:var(--muted);margin:14px 0 0}
+.err{color:var(--red);font-size:13px;min-height:1em;margin:10px 0 0}
+#status{font-family:Georgia,serif;font-style:italic;font-size:22px}
+#credit{position:fixed;left:16px;bottom:10px;font-size:10px;color:var(--muted);z-index:3}
+#credit a{color:inherit}
+body.dark header,body.dark #credit{color:#e9e4d8}
+body.dark header b{color:#ff7a66}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<header><span><b>Clumsy Horse</b> · Game 02 · prototype</span><button id="stop" hidden>Stop</button></header>
+
+<div class="over" id="start">
+  <form class="card" id="form">
+    <h1>Your street, played</h1>
+    <p class="lede">Put on headphones. Tell it where you grew up.</p>
+    <label for="street">The street you grew up on</label>
+    <input id="street" required autocomplete="off" placeholder="Elm Street, Decatur, GA">
+    <div class="row">
+      <div><label for="year">A year you lived there</label><input id="year" required inputmode="numeric" pattern="(19|20)[0-9]{2}" placeholder="1988"></div>
+      <div></div>
+    </div>
+    <button class="go" type="submit">Listen</button>
+    <p class="err" id="err" role="alert"></p>
+    <p class="small">Your street is looked up through OpenStreetMap and Open-Meteo. Clumsy Horse doesn't keep it. Adding the town helps.</p>
+  </form>
+</div>
+
+<div class="over" id="loading" hidden><p id="status">Finding it…</p></div>
+
+<div class="over" id="end" hidden>
+  <div class="card">
+    <h1 id="endTitle">Your street, as a song</h1>
+    <p class="lede" id="endText"></p>
+    <button class="go" id="again">Hear it again</button>
+    <button class="go alt" id="another">Try another street</button>
+  </div>
+</div>
+
+<div id="credit">Map data © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap contributors</a> · Weather by <a href="https://open-meteo.com/" target="_blank" rel="noopener">Open-Meteo.com</a></div>
+
+<script>
+{
+const $ = s => document.querySelector(s);
+const PAPER='#f2ede3', INK='#1d1b18', RED='#d42f1e', MUTED='#6f675d';
+const RAD = Math.PI/180;
+const cv = $('#cv'), cx = cv.getContext('2d');
+let W=0,H=0,DPR=1;
+function resize(){DPR=Math.min(2,window.devicePixelRatio||1);W=innerWidth;H=innerHeight;cv.width=W*DPR;cv.height=H*DPR;cx.setTransform(DPR,0,0,DPR,0,0)}
+addEventListener('resize',resize);resize();
+const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+/* ---------- seeded random ---------- */
+function hash(str){let h=2166136261;for(const c of str){h^=c.charCodeAt(0);h=Math.imul(h,16777619)}return h>>>0}
+function rng(seed){let s=seed>>>0;return()=>{s=(s+0x6D2B79F5)>>>0;let t=s;t=Math.imul(t^t>>>15,t|1);t^=t+Math.imul(t^t>>>7,t|61);return((t^t>>>14)>>>0)/4294967296}}
+
+/* ---------- lookups ---------- */
+async function getJSON(url,opts={},ms=20000){
+  const ctl=new AbortController();const id=setTimeout(()=>ctl.abort(),ms);
+  try{const r=await fetch(url,{...opts,signal:ctl.signal});if(!r.ok)throw new Error(r.status);return await r.json()}finally{clearTimeout(id)}
+}
+async function geocode(q){
+  const j=await getJSON('https://nominatim.openstreetmap.org/search?format=jsonv2&limit=1&addressdetails=1&q='+encodeURIComponent(q));
+  if(!j.length)return null;
+  const a=j[0];return{lat:+a.lat,lon:+a.lon,road:(a.address&&a.address.road)||a.name||'',label:a.display_name};
+}
+async function streets(lat,lon){
+  const q=`[out:json][timeout:25];way(around:650,${lat},${lon})[highway~"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|pedestrian)$"];(._;>;);out body;`;
+  return getJSON('https://overpass-api.de/api/interpreter',{method:'POST',body:'data='+encodeURIComponent(q),headers:{'Content-Type':'application/x-www-form-urlencoded'}},30000);
+}
+async function weather(lat,lon){
+  return getJSON(`https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current=temperature_2m,weather_code,is_day,cloud_cover,precipitation,wind_speed_10m&temperature_unit=fahrenheit&wind_speed_unit=mph&timezone=auto`,{},12000);
+}
+
+/* ---------- street geometry ---------- */
+const SUFFIX=new Set('st street ave avenue av rd road dr drive ln lane blvd boulevard ct court pl place way cir circle ter terrace pkwy parkway hwy highway trl trail n s e w north south east west ne nw se sw the'.split(' '));
+function core(name){return (name||'').toLowerCase().replace(/[^a-z0-9 ]/g,' ').split(/\s+/).filter(w=>w&&!SUFFIX.has(w)&&!/^\d+$/.test(w)).join(' ')}
+function buildGeo(osm,lat0,lon0,wanted){
+  const kx=111320*Math.cos(lat0*RAD),ky=110540;
+  const nodes=new Map(),ways=[],deg=new Map();
+  for(const e of osm.elements)if(e.type==='node')nodes.set(e.id,{x:(e.lon-lon0)*kx,y:-(e.lat-lat0)*ky});
+  for(const e of osm.elements)if(e.type==='way'){
+    const ids=e.nodes.filter(id=>nodes.has(id));if(ids.length<2)continue;
+    ways.push({ids,name:(e.tags&&e.tags.name)||'',hw:e.tags.highway});
+    ids.forEach((id,i)=>deg.set(id,(deg.get(id)||0)+((i===0||i===ids.length-1)?1:2)));
+  }
+  if(!ways.length)return null;
+  const P=id=>nodes.get(id);
+  const distTo=w=>Math.min(...w.ids.map(id=>Math.hypot(P(id).x,P(id).y)));
+  const want=core(wanted);
+  let pool=want?ways.filter(w=>core(w.name)===want):[];
+  if(!pool.length&&want)pool=ways.filter(w=>{const c=core(w.name);return c&&(c.includes(want)||want.includes(c))});
+  let seed;
+  if(pool.length)seed=pool.reduce((a,b)=>distTo(a)<distTo(b)?a:b);
+  else{seed=ways.filter(w=>w.name).reduce((a,b)=>distTo(a)<distTo(b)?a:b,ways[0]);pool=ways.filter(w=>w.name&&w.name===seed.name)}
+  // chain ways of the same street end to end
+  let chain=[...seed.ids];const used=new Set([seed]);let grew=true;
+  while(grew){grew=false;for(const w of pool){if(used.has(w))continue;const a=w.ids[0],b=w.ids[w.ids.length-1],h=chain[0],t=chain[chain.length-1];
+    if(a===t){chain=chain.concat(w.ids.slice(1))}else if(b===t){chain=chain.concat([...w.ids].reverse().slice(1))}
+    else if(b===h){chain=w.ids.slice(0,-1).concat(chain)}else if(a===h){chain=[...w.ids].reverse().slice(0,-1).concat(chain)}else continue;
+    used.add(w);grew=true}}
+  const line=chain.map(P);
+  let total=0;for(let i=1;i<line.length;i++)total+=Math.hypot(line[i].x-line[i-1].x,line[i].y-line[i-1].y);
+  const allLen=ways.reduce((s,w)=>{let l=0;for(let i=1;i<w.ids.length;i++)l+=Math.hypot(P(w.ids[i]).x-P(w.ids[i-1]).x,P(w.ids[i]).y-P(w.ids[i-1]).y);return s+l},0);
+  return{ways:ways.map(w=>w.ids.map(P)),line,lineIds:chain,deg,P,name:seed.name||wanted,total,density:allLen/(Math.PI*650*650)*1000};
+}
+function fakeGeo(name,seed){ // used only if the street lookup fails
+  const r=rng(seed),ways=[],line=[];let x=-400,y=(r()-.5)*80;
+  for(let i=0;i<14;i++){line.push({x,y});x+=60+r()*20;y+=(r()-.5)*60}
+  for(let i=0;i<9;i++){const gx=-450+i*110+(r()-.5)*30;ways.push([{x:gx,y:-500},{x:gx+(r()-.5)*60,y:0},{x:gx+(r()-.5)*60,y:500}])}
+  ways.push(line);const deg=new Map();
+  return{ways,line,lineIds:null,deg,P:null,name,total:900,density:6,fake:true};
+}
+function melodyFromStreet(geo,N){
+  const L=geo.line,seg=[0];for(let i=1;i<L.length;i++)seg.push(seg[i-1]+Math.hypot(L[i].x-L[i-1].x,L[i].y-L[i-1].y));
+  const tot=seg[seg.length-1]||1,pts=[];
+  for(let k=0;k<N;k++){const d=tot*k/(N-1);let i=1;while(i<seg.length-1&&seg[i]<d)i++;const f=(d-seg[i-1])/((seg[i]-seg[i-1])||1);pts.push({x:L[i-1].x+(L[i].x-L[i-1].x)*f,y:L[i-1].y+(L[i].y-L[i-1].y)*f})}
+  // principal axis
+  const mx=pts.reduce((s,p)=>s+p.x,0)/N,my=pts.reduce((s,p)=>s+p.y,0)/N;let sxx=0,syy=0,sxy=0;
+  for(const p of pts){sxx+=(p.x-mx)**2;syy+=(p.y-my)**2;sxy+=(p.x-mx)*(p.y-my)}
+  const th=.5*Math.atan2(2*sxy,sxx-syy),v=pts.map(p=>-(p.x-mx)*Math.sin(th)+(p.y-my)*Math.cos(th));
+  const vmin=Math.min(...v),vr=Math.max(...v)-vmin;
+  let degs;
+  if(vr>10)degs=v.map(q=>Math.round((q-vmin)/vr*7));
+  else{let acc=3;degs=pts.map((p,k)=>{if(k>0&&k<N-1){const a1=Math.atan2(p.y-pts[k-1].y,p.x-pts[k-1].x),a2=Math.atan2(pts[k+1].y-p.y,pts[k+1].x-p.x);let t=(a2-a1)/RAD;t=((t+540)%360)-180;acc+=Math.round(t/12)}return Math.max(0,Math.min(7,acc))})}
+  // corners are accents: a crossing street within 15 m
+  const cross=[];if(geo.lineIds)geo.lineIds.forEach(id=>{if((geo.deg.get(id)||0)>2)cross.push(geo.P(id))});
+  const accent=pts.map(()=>false),gap=tot/(N-1);
+  for(const c of cross){let bi=0,bd=1e9;pts.forEach((p,i)=>{const dd=Math.hypot(c.x-p.x,c.y-p.y);if(dd<bd){bd=dd;bi=i}});if(bd<gap*.6)accent[bi]=true}
+  const deadEnd=geo.lineIds?((geo.deg.get(geo.lineIds[geo.lineIds.length-1])||0)<=1):false;
+  // straight stretches hold the note
+  const notes=[];degs.forEach((d,k)=>{if(deadEnd&&k===N-1)return;const prev=notes[notes.length-1];if(prev&&prev.d===d&&!accent[k]&&prev.len<3)prev.len++;else notes.push({slot:k,d,len:1,acc:accent[k]})});
+  return{notes,pts,degs,accent,deadEnd};
+}
+
+/* ---------- sky ---------- */
+function jd(ms){return ms/86400000+2440587.5}
+function sunEq(d){const g=(357.529+.98560028*d)*RAD,q=280.459+.98564736*d,L=(q+1.915*Math.sin(g)+.020*Math.sin(2*g))*RAD,e=23.439*RAD;return{ra:Math.atan2(Math.cos(e)*Math.sin(L),Math.cos(L)),dec:Math.asin(Math.sin(e)*Math.sin(L)),lam:L}}
+function moonEq(d){const L=218.316+13.176396*d,M=(134.963+13.064993*d)*RAD,F=(93.272+13.229350*d)*RAD,lam=(L+6.289*Math.sin(M))*RAD,b=5.128*Math.sin(F)*RAD,e=23.439*RAD;
+  return{ra:Math.atan2(Math.sin(lam)*Math.cos(e)-Math.tan(b)*Math.sin(e),Math.cos(lam)),dec:Math.asin(Math.sin(b)*Math.cos(e)+Math.cos(b)*Math.sin(e)*Math.sin(lam)),lam}}
+function altaz(ra,dec,d,lat,lon){const lst=(280.46061837+360.98564736629*d+lon)*RAD,H=lst-ra,p=lat*RAD;
+  const alt=Math.asin(Math.sin(p)*Math.sin(dec)+Math.cos(p)*Math.cos(dec)*Math.cos(H));
+  let az=Math.atan2(-Math.cos(dec)*Math.sin(H),Math.sin(dec)*Math.cos(p)-Math.cos(dec)*Math.sin(p)*Math.cos(H));if(az<0)az+=2*Math.PI;return{alt:alt/RAD,az:az/RAD}}
+// bright stars: name, RA hours, Dec degrees, magnitude (J2000, rounded)
+const STARS=[["Sirius",6.752,-16.72,-1.5],["Canopus",6.399,-52.70,-.7],["Arcturus",14.261,19.18,-.05],["Vega",18.616,38.78,0],["Capella",5.278,46.00,.1],["Rigel",5.242,-8.20,.1],["Procyon",7.655,5.23,.4],["Betelgeuse",5.919,7.41,.5],["Achernar",1.629,-57.24,.5],["Altair",19.846,8.87,.8],["Aldebaran",4.599,16.51,.9],["Antares",16.490,-26.43,1],["Spica",13.420,-11.16,1],["Pollux",7.755,28.03,1.1],["Fomalhaut",22.961,-29.62,1.2],["Deneb",20.690,45.28,1.3],["Regulus",10.139,11.97,1.4],["Castor",7.577,31.89,1.6],["Bellatrix",5.419,6.35,1.6],["Alnilam",5.604,-1.20,1.7],["Alnitak",5.679,-1.94,1.8],["Mintaka",5.533,-.30,2.2],["Saiph",5.796,-9.67,2.1],["Polaris",2.530,89.26,2],["Dubhe",11.062,61.75,1.8],["Merak",11.031,56.38,2.4],["Phecda",11.897,53.69,2.4],["Megrez",12.257,57.03,3.3],["Alioth",12.900,55.96,1.8],["Mizar",13.399,54.93,2.2],["Alkaid",13.792,49.31,1.9],["Mirfak",3.405,49.86,1.8],["Alpheratz",.140,29.09,2.1],["Hamal",2.120,23.46,2],["Denebola",11.818,14.57,2.1],["Alphecca",15.578,26.71,2.2],["Rasalhague",17.582,12.56,2.1],["Schedar",.675,56.54,2.2],["Caph",.153,59.15,2.3],["Navi",.945,60.72,2.2],["Ruchbah",1.430,60.24,2.7],["Segin",1.907,63.67,3.4],["Shaula",17.560,-37.10,1.6],["Sadr",20.370,40.26,2.2],["Albireo",19.512,27.96,3.1],["Algol",3.136,40.96,2.1],["Elnath",5.438,28.61,1.7],["Alhena",6.629,16.40,1.9],["Kochab",14.845,74.16,2.1],["Acrux",12.443,-63.10,.8],["Mimosa",12.795,-59.69,1.3],["Gacrux",12.519,-57.11,1.6],["Hadar",14.064,-60.37,.6],["Rigil Kent",14.660,-60.83,-.3]];
+const LINES=[["Dubhe","Merak"],["Merak","Phecda"],["Phecda","Megrez"],["Megrez","Dubhe"],["Megrez","Alioth"],["Alioth","Mizar"],["Mizar","Alkaid"],["Betelgeuse","Bellatrix"],["Bellatrix","Mintaka"],["Mintaka","Alnilam"],["Alnilam","Alnitak"],["Alnitak","Saiph"],["Saiph","Rigel"],["Rigel","Mintaka"],["Betelgeuse","Alnitak"],["Caph","Schedar"],["Schedar","Navi"],["Navi","Ruchbah"],["Ruchbah","Segin"],["Vega","Deneb"],["Deneb","Altair"],["Altair","Vega"],["Acrux","Gacrux"],["Mimosa","Acrux"],["Castor","Pollux"]];
+function skyAt(ms,lat,lon){
+  const d=jd(ms)-2451545;
+  const stars=STARS.map(([n,ra,dec,m])=>({n,m,...altaz(ra*15*RAD,dec*RAD,d,lat,lon)}));
+  const s=sunEq(d),mo=moonEq(d);let el=(mo.lam-s.lam)/RAD;el=((el%360)+360)%360;
+  return{stars,sun:altaz(s.ra,s.dec,d,lat,lon),moon:{...altaz(mo.ra,mo.dec,d,lat,lon),illum:(1-Math.cos(el*RAD))/2,waxing:el<180}};
+}
+
+/* ---------- audio ---------- */
+let AC,master,verb,noiseBuf;
+function initAudio(){
+  if(AC)return;AC=new (window.AudioContext||window.webkitAudioContext)();
+  const comp=AC.createDynamicsCompressor();comp.threshold.value=-14;comp.ratio.value=3;comp.connect(AC.destination);
+  master=AC.createGain();master.gain.value=.8;master.connect(comp);
+  verb=AC.createConvolver();const len=AC.sampleRate*2.6,ir=AC.createBuffer(2,len,AC.sampleRate);
+  for(let c=0;c<2;c++){const ch=ir.getChannelData(c);for(let i=0;i<len;i++)ch[i]=(Math.random()*2-1)*Math.pow(1-i/len,2.4)}
+  verb.buffer=ir;verb.wet=AC.createGain();verb.connect(verb.wet);verb.wet.connect(master);
+  noiseBuf=AC.createBuffer(1,AC.sampleRate*2,AC.sampleRate);const nd=noiseBuf.getChannelData(0);for(let i=0;i<nd.length;i++)nd[i]=Math.random()*2-1;
+}
+const mtof=m=>440*Math.pow(2,(m-69)/12);
+function voice(m,t,dur,o){
+  const osc=AC.createOscillator(),f=AC.createBiquadFilter(),g=AC.createGain(),send=AC.createGain();
+  osc.type=o.type||'triangle';osc.frequency.value=mtof(m);osc.detune.value=o.detune||0;
+  f.type='lowpass';f.frequency.value=o.cut||2000;f.Q.value=o.q||.7;
+  const a=o.att||.01,r=o.rel||.25,pk=o.gain||.2;
+  g.gain.setValueAtTime(0,t);g.gain.linearRampToValueAtTime(pk,t+a);g.gain.setValueAtTime(pk,t+Math.max(a,dur-.02));g.gain.exponentialRampToValueAtTime(.0005,t+dur+r);
+  osc.connect(f);f.connect(g);g.connect(master);g.connect(send);send.gain.value=o.wet??.3;send.connect(verb);
+  osc.start(t);osc.stop(t+dur+r+.05);
+}
+function bell(m,t,g){voice(m,t,.05,{type:'sine',gain:g,att:.004,rel:1.6,cut:8000,wet:.6});voice(m+19,t,.02,{type:'sine',gain:g*.25,att:.002,rel:.6,cut:8000,wet:.6})}
+function noise(t,dur,o){const s=AC.createBufferSource(),f=AC.createBiquadFilter(),g=AC.createGain();s.buffer=noiseBuf;s.loop=true;f.type=o.ft||'highpass';f.frequency.value=o.f||7000;f.Q.value=o.q||.7;
+  const pk=o.gain||.05,a=o.att||.002;g.gain.setValueAtTime(0,t);g.gain.linearRampToValueAtTime(pk,t+a);g.gain.exponentialRampToValueAtTime(.0005,t+dur);
+  s.connect(f);f.connect(g);g.connect(master);if(o.wet){const w=AC.createGain();w.gain.value=o.wet;g.connect(w);w.connect(verb)}s.start(t,Math.random());s.stop(t+dur+.05)}
+function kick(t,g=.9){const o=AC.createOscillator(),v=AC.createGain();o.frequency.setValueAtTime(120,t);o.frequency.exponentialRampToValueAtTime(42,t+.18);v.gain.setValueAtTime(g,t);v.gain.exponentialRampToValueAtTime(.001,t+.4);o.connect(v);v.connect(master);o.start(t);o.stop(t+.45)}
+
+/* ---------- the piece ---------- */
+const MODES={ionian:[0,2,4,5,7,9,11],dorian:[0,2,3,5,7,9,10],mixolydian:[0,2,4,5,7,9,10],aeolian:[0,2,3,5,7,8,10],lydian:[0,2,4,6,7,9,11]};
+const MODE_ORDER=['dorian','mixolydian','aeolian','lydian','ionian'];
+const PROGS=[[0,5,3,4],[0,3,4,0],[5,3,0,4],[0,4,5,3],[0,2,3,4]];
+// sections in bars
+const SECT=[['intro',2],['a',6],['b',6],['reveal',6],['sky',8],['now',6],['end',2]];
+let P=null; // current piece
+
+function compose(inp){
+  const {geo,lat,lon,year,wx,street}=inp;
+  const r=rng(hash(street+year));
+  const era=Math.max(0,Math.min(1,(year-1950)/75));
+  const hour=new Date().getHours(),night=hour<6||hour>=21;
+  const root=45+(Math.floor((lon+180)/2)%12);
+  const modeName=MODE_ORDER[Math.floor(Math.abs(lat)/11)%MODE_ORDER.length];
+  const tempo=Math.round((76+era*34)*(night?.94:1));
+  const busy=Math.max(0,Math.min(1,(geo.density-2)/12));
+  const mel=melodyFromStreet(geo,16);
+  // sky "then": tonight's date in that year, 9 PM at the street
+  const off=wx?wx.utc_offset_seconds:Math.round(lon/15)*3600;
+  const now=new Date(),then=Date.UTC(year,now.getUTCMonth(),now.getUTCDate(),21,0,0)-off*1000;
+  const skyThen=skyAt(then,lat,lon);
+  const skyNow=skyAt(Date.now(),lat,lon);
+  const facing=lat>=0?180:0;
+  const vis=skyThen.stars.filter(s=>s.alt>3).sort((a,b)=>a.m-b.m).slice(0,16).sort((a,b)=>((a.az-facing+540)%360)-((b.az-facing+540)%360));
+  const cur=wx&&wx.current;
+  const code=cur?cur.weather_code:-1;
+  const wet=cur?(cur.precipitation>0||(code>=51&&code<=67)||(code>=80&&code<=82)||code>=95):false;
+  const snow=cur?((code>=71&&code<=77)||code===85||code===86):false;
+  const isDay=cur?!!cur.is_day:(skyNow.sun.alt>0);
+  return{geo,mel,lat,lon,year,street,era,night,root,modeName,tempo,busy,prog:PROGS[Math.floor(r()*PROGS.length)],
+    leadType:era<.33?'triangle':era<.66?'square':'sawtooth',cut:(900+era*2600)*(night?.65:1),wetAmt:night?.45:.28,
+    skyThen,skyNow,vis,thenMs:then,off,cur,wet,snow,isDay,wind:cur?cur.wind_speed_10m:0,clouds:cur?cur.cloud_cover:30,seed:hash(street+year)};
+}
+function noteOf(p,d,mode,oct=0){const sc=MODES[mode];const o=Math.floor(d/7),i=((d%7)+7)%7;return p.root+12+sc[i]+12*(o+oct)}
+function chordAt(p,bar){return p.prog[bar%4]}
+
+let sched=null,visEvents=[],T0=0,BEAT=.5,BARS=0,starts=[];
+function play(p){
+  initAudio();AC.resume();P=p;visEvents=[];BEAT=60/p.tempo;
+  verb.wet.gain.value=p.wetAmt;starts=[];let b=0;for(const [n,l] of SECT){starts.push([n,b,l]);b+=l}BARS=b;
+  T0=AC.currentTime+.15;let next=0;const r=rng(p.seed);
+  clearInterval(sched);
+  sched=setInterval(()=>{while(next<BARS&&T0+next*4*BEAT<AC.currentTime+.4){scheduleBar(p,next,r);next++}
+    if(AC.currentTime>T0+BARS*4*BEAT+1.5){clearInterval(sched);finish()}},60);
+}
+function sectionOf(bar){for(const [n,s,l] of starts)if(bar>=s&&bar<s+l)return[n,bar-s,l];return['end',0,1]}
+function scheduleBar(p,bar,r){
+  const t=T0+bar*4*BEAT,[sec,k,len]=sectionOf(bar),B=BEAT;
+  const mode=(sec==='now'&&p.isDay)?'ionian':p.modeName;
+  const ch=sec==='end'?0:chordAt(p,bar);
+  const padG=sec==='sky'?.05+.05*p.skyThen.moon.illum:sec==='intro'?.035:.045;
+  // pad
+  if(sec!=='end'||k===0){const dur=sec==='end'?8*B:4*B;[0,2,4].forEach((iv,j)=>voice(noteOf(p,ch+iv,mode,-1),t,dur,{type:'sine',gain:padG,att:sec==='intro'?2.5:.6,rel:sec==='end'?3:1,cut:1200,wet:.5,detune:(j-1)*6}))
+    if(sec==='sky'&&p.skyThen.moon.illum>.5)voice(noteOf(p,ch+8,mode,-1),t,4*B,{type:'sine',gain:.025,att:.8,rel:1,wet:.6})}
+  // bass
+  if(['a','b','reveal','now'].includes(sec))for(const bt of [0,2,2.75].slice(0,p.busy>.5?3:2))voice(noteOf(p,ch,mode,-2),t+bt*B,B*(bt===0?1.4:.6),{type:'triangle',gain:.22,cut:500,wet:.05});
+  // drums
+  const drums=sec==='a'&&k>=2||sec==='b'||sec==='reveal'||sec==='now';
+  if(drums){kick(t,.8);kick(t+2*B,.7);if(p.busy>.6)kick(t+2.5*B,.45);
+    if(sec!=='a')[1,3].forEach(bt=>noise(t+bt*B,.18,{ft:'bandpass',f:1800,q:.8,gain:.16,wet:.2}));
+    for(let i=0;i<8;i++)if(r()<.45+p.busy*.5)noise(t+i*B/2,.05,{f:7500,gain:i%2?.03:.05})}
+  if(sec==='sky')for(let i=0;i<4;i++)noise(t+i*B+B/2,.04,{f:9000,gain:.015});
+  // melody
+  const hook=(half,oct,gain,vis)=>p.mel.notes.forEach(n=>{if(half&&n.slot>=8)return;
+    const tt=T0+(bar+(n.slot>=8?1:0))*4*BEAT+(n.slot%8)*B/2;
+    voice(noteOf(p,n.d,mode,oct),tt,n.len*B/2*.95,{type:p.leadType,gain:gain*(n.acc?1.25:1),cut:p.cut*(n.acc?1.4:1),att:.012,rel:.18,wet:.25,detune:(1-p.era)*(r()-.5)*14});
+    if(vis)visEvents.push({t:tt,kind:'note',slot:n.slot,d:n.d,len:n.len})});
+  if(sec==='a'&&k%2===0)hook(true,-1,.09,true);
+  if(sec==='b'&&k%2===0)hook(false,0,.1,true);
+  if(sec==='reveal'&&k%2===0)hook(false,0,.12,true);
+  if(sec==='now'&&k%2===0&&k<4)hook(false,p.isDay?0:-1,.11,true);
+  // sky bridge: each visible star is a bell, ordered across the sky, higher star = higher note
+  if(sec==='sky'&&k<6){const vis=p.vis,per=Math.max(1,Math.ceil(vis.length/6));
+    vis.slice(k*per,k*per+per).forEach((s,i)=>{const tt=t+i*(4*B/per);const d=Math.round(s.alt/90*9)+2;bell(noteOf(p,d,mode,0),tt,Math.min(.16,.05+.04*(2.5-s.m)));visEvents.push({t:tt,kind:'star',n:s.n})})}
+  if(sec==='sky'&&k===0&&p.skyThen.moon.alt>0)bell(noteOf(p,11,mode,0),t+B,.08);
+  // weather textures right now
+  if(sec==='now'){if(p.wet||p.snow)for(let i=0;i<16;i++)if(r()<(p.snow?.25:.6))noise(t+r()*4*B,.03,{ft:'bandpass',f:p.snow?6000:3000+r()*3000,q:3,gain:p.snow?.02:.05,wet:.3});
+    if(p.wind>8)noise(t,4*B,{ft:'bandpass',f:500+p.wind*20,q:1.5,gain:Math.min(.08,p.wind/300),att:1.5,wet:.4})}
+  if(sec==='end'&&k===0){voice(noteOf(p,0,mode,0),t,6*B,{type:p.leadType,gain:.08,att:.05,rel:2.5,cut:p.cut,wet:.5})}
+}
+
+/* ---------- drawing ---------- */
+function secProgress(){if(!P||!AC)return['idle',0,0];const tb=(AC.currentTime-T0)/(4*BEAT);if(tb<0)return['intro',0,0];const bar=Math.floor(tb),[n,k,l]=sectionOf(Math.min(bar,BARS-1));return[n,(k+(tb-bar))/l,tb]}
+const ease=x=>x<.5?2*x*x:1-Math.pow(-2*x+2,2)/2;
+const lerp=(a,b,f)=>a+(b-a)*f;
+function staffPos(slot,d){const x0=W*.14,x1=W*.86,yc=H*.5,sp=Math.min(H*.05,26);return{x:x0+(x1-x0)*slot/15,y:yc+sp*2-d*sp*.6}}
+function mapScale(){return Math.min(W,H)*.42/650}
+function mapPos(p){const s=mapScale();return{x:W/2+p.x*s,y:H/2+p.y*s}}
+function draw(){
+  requestAnimationFrame(draw);
+  cx.fillStyle=PAPER;cx.fillRect(0,0,W,H);
+  if(!P)return idleDraw();
+  const [sec,f,tb]=secProgress(),now=AC.currentTime;
+  const p=P,mel=p.mel;
+  const order=['intro','a','b','reveal','sky','now','end'],si=order.indexOf(sec);
+  document.body.classList.toggle('dark',sec==='sky'||(si>=5&&!p.isDay));
+  // backgrounds
+  if(si>=4){const nightC='#13172a';
+    if(sec==='sky'){cx.fillStyle=nightC;cx.globalAlpha=Math.min(1,f*6);cx.fillRect(0,0,W,H);cx.globalAlpha=1}
+    else{const dayC=p.isDay?(p.clouds>70?'#b9c3c9':'#bcd6e6'):'#1d2540';cx.fillStyle=nightC;cx.fillRect(0,0,W,H);cx.fillStyle=dayC;cx.globalAlpha=sec==='end'?1:Math.min(1,f*4);cx.fillRect(0,0,W,H);cx.globalAlpha=1}}
+  // staff + hook (intro to reveal)
+  if(si<=3){
+    const fade=sec==='reveal'?Math.max(0,1-f*3):Math.min(1,si===0?f:1);
+    cx.strokeStyle=INK;cx.globalAlpha=.25*fade;cx.lineWidth=1;
+    for(let i=0;i<5;i++){const y=staffPos(0,i*1.67).y;cx.beginPath();cx.moveTo(W*.1,y);cx.lineTo(W*.9,y);cx.stroke()}
+    cx.globalAlpha=1;
+    const m=sec==='reveal'?ease(Math.min(1,Math.max(0,(f-.1)/.45))):0;
+    // other streets fade in during the reveal
+    if(sec==='reveal'){cx.strokeStyle=INK;cx.lineWidth=1.4;cx.globalAlpha=Math.min(.7,Math.max(0,(f-.35)*2));
+      for(const w of p.geo.ways){cx.beginPath();w.forEach((q,i)=>{const a=mapPos(q);i?cx.lineTo(a.x,a.y):cx.moveTo(a.x,a.y)});cx.stroke()}cx.globalAlpha=1}
+    // the hook line: staff shape morphing into the real street
+    const heard=visEvents.filter(e=>e.kind==='note'&&e.t<=now);
+    const reached=new Set(heard.map(e=>e.slot));
+    const pts=mel.pts.map((q,i)=>{const a=staffPos(i,mel.degs[i]),b=mapPos(q);return{x:lerp(a.x,b.x,m),y:lerp(a.y,b.y,m)}});
+    cx.strokeStyle=RED;cx.lineWidth=lerp(2,5,m);cx.lineJoin=cx.lineCap='round';
+    const upTo=m>=.05?15:Math.max(-1,...[...reached].map(s=>{const n=mel.notes.find(x=>x.slot===s);return s+(n?n.len-1:0)}));
+    cx.globalAlpha=si>=2?1:.5;cx.setLineDash(m>.05?[]:[4,6]);cx.beginPath();
+    pts.forEach((q,i)=>{if(i>upTo)return;i?cx.lineTo(q.x,q.y):cx.moveTo(q.x,q.y)});
+    cx.stroke();cx.setLineDash([]);cx.globalAlpha=1;
+    // note dots, flaring when played
+    for(const n of mel.notes){const q=pts[n.slot];const last=heard.filter(e=>e.slot===n.slot).pop();if(!last&&m<.05)continue;
+      const age=last?now-last.t:9,rr=(n.acc?6:4.5)+Math.max(0,8*(1-age*3));cx.fillStyle=n.acc?RED:INK;cx.beginPath();cx.arc(q.x,q.y,reduce?5:rr,0,7);cx.fill()}
+    if(sec==='reveal'&&f>.5){const a=Math.min(1,(f-.5)*4);cx.globalAlpha=a;
+      const h=mapPos({x:0,y:0});cx.fillStyle=PAPER;cx.strokeStyle=INK;cx.lineWidth=2;cx.beginPath();cx.moveTo(h.x-9,h.y+8);cx.lineTo(h.x-9,h.y-2);cx.lineTo(h.x,h.y-10);cx.lineTo(h.x+9,h.y-2);cx.lineTo(h.x+9,h.y+8);cx.closePath();cx.fill();cx.stroke();
+      cx.fillStyle=RED;cx.font='italic 28px Georgia, serif';cx.textAlign='center';cx.fillText(p.geo.name,W/2,H-70);
+      cx.fillStyle=INK;cx.font='12px ui-monospace, Menlo, monospace';cx.fillText(p.geo.fake?'(I couldn’t read the real streets, so this one is invented)':'the melody you’ve been hearing is this street',W/2,H-46);cx.globalAlpha=1}
+    if(si===0){cx.fillStyle=MUTED;cx.globalAlpha=Math.sin(Math.min(1,f)*Math.PI);cx.font='italic 20px Georgia, serif';cx.textAlign='center';cx.fillText('listen',W/2,H*.3);cx.globalAlpha=1}
+  }
+  // sky then
+  if(sec==='sky'){drawSky(p,p.skyThen,Math.min(1,f*5),true,now);
+    caption(new Date(p.thenMs+p.off*1000).toLocaleDateString('en-US',{month:'long',day:'numeric',year:'numeric',timeZone:'UTC'})+' · 9 PM · above '+p.geo.name,'#e9e4d8',Math.min(1,f*4))}
+  // right now
+  if(sec==='now'||sec==='end'){const a=sec==='end'?1:Math.min(1,f*4);drawNow(p,a,now)}
+}
+function horizonY(){return H*.78}
+function skyXY(alt,az,facing){let d=((az-facing+540)%360)-180;return{x:W/2+d/100*W*.5,y:horizonY()-Math.max(0,alt)/80*horizonY()*.92,ok:Math.abs(d)<=100&&alt>0}}
+function drawSky(p,sky,a,lines,now){
+  const facing=p.lat>=0?180:0;cx.globalAlpha=a;
+  const bg=rng(P.seed+3);cx.fillStyle='rgba(244,239,226,.45)';for(let i=0;i<220;i++){const x=bg()*W,y=bg()*horizonY(),r=bg()*1.1+.3;cx.fillRect(x,y,r,r)} // faint filler stars, decorative only
+  if(lines){const byN=Object.fromEntries(sky.stars.map(s=>[s.n,s]));cx.strokeStyle='rgba(233,228,216,.25)';cx.lineWidth=1;
+    for(const [x,y] of LINES){const s1=byN[x],s2=byN[y];if(!s1||!s2)continue;const A=skyXY(s1.alt,s1.az,facing),Bp=skyXY(s2.alt,s2.az,facing);if(A.ok&&Bp.ok&&Math.abs(A.x-Bp.x)<W*.4){cx.beginPath();cx.moveTo(A.x,A.y);cx.lineTo(Bp.x,Bp.y);cx.stroke()}}}
+  const flares=visEvents.filter(e=>e.kind==='star'&&e.t<=now);
+  for(const s of sky.stars){const q=skyXY(s.alt,s.az,facing);if(!q.ok)continue;const fl=flares.filter(e=>e.n===s.n).pop(),age=fl?now-fl.t:9;
+    const rr=Math.max(.8,2.8-s.m*.6)+(reduce?0:Math.max(0,6*(1-age*1.5)));cx.fillStyle='#f4efe2';cx.beginPath();cx.arc(q.x,q.y,rr,0,7);cx.fill();
+    if(age<1.2){cx.fillStyle='rgba(244,239,226,'+(1-age/1.2)+')';cx.font='11px ui-monospace, Menlo, monospace';cx.textAlign='left';cx.fillText(s.n,q.x+8,q.y-6)}}
+  const mo=sky.moon,mq=skyXY(mo.alt,mo.az,facing);
+  if(mq.ok)moonGlyph(mq.x,mq.y,22,mo.illum,mo.waxing);
+  else{cx.fillStyle='#e9e4d8';cx.font='13px ui-monospace, Menlo, monospace';cx.textAlign='right';cx.fillText('moon '+Math.round(mo.illum*100)+'% full, '+(mo.alt>0?'behind you':'below the horizon'),W-16,H-40)}
+  houses('#0a0c16','#e8a54b');cx.globalAlpha=1;
+}
+function moonGlyph(x,y,r,illum,waxing){ // lit disc, then a dark disc slid across it to show the phase (approximate)
+  cx.save();cx.beginPath();cx.arc(x,y,r,0,7);cx.clip();cx.fillStyle='#f4efe2';cx.fillRect(x-r,y-r,2*r,2*r);
+  cx.fillStyle='#13172a';cx.beginPath();cx.arc(x+(waxing?-1:1)*2*r*illum,y,r*1.02,0,7);cx.fill();cx.restore()}
+function houses(c,win){const y=horizonY();cx.fillStyle=c;cx.beginPath();cx.moveTo(0,H);cx.lineTo(0,y);
+  const r=rng(P.seed);let x=0;while(x<W){const w=60+r()*70,h=r()*20;cx.lineTo(x,y-h);if(Math.abs(x+w/2-W/2)<w){cx.lineTo(x,y-34);cx.lineTo(x+w/2,y-62);cx.lineTo(x+w,y-34)}cx.lineTo(x+w,y-h);x+=w}
+  cx.lineTo(W,H);cx.fill();cx.fillStyle=win;cx.fillRect(W/2-8,y-26,14,14)}
+function caption(text,color,a){cx.globalAlpha=a;cx.fillStyle=color;cx.font='italic 22px Georgia, serif';cx.textAlign='center';cx.fillText(text,W/2,H-24-(H-horizonY())/2+30);cx.globalAlpha=1}
+function drawNow(p,a,now){
+  const s=p.skyNow;cx.globalAlpha=a;const facing=p.lat>=0?180:0;
+  if(!p.isDay)drawSky(p,s,a,false,now);
+  else{const q=skyXY(s.sun.alt,s.sun.az,facing);cx.fillStyle='#f2c94c';cx.beginPath();cx.arc(q.ok?q.x:W*.8,q.ok?q.y:H*.2,30,0,7);cx.fill()}
+  const r=rng(p.seed+7),n=Math.round(p.clouds/12);cx.fillStyle=p.isDay?'rgba(255,255,255,.85)':'rgba(120,128,150,.5)';
+  for(let i=0;i<n;i++){const x=((r()*W+now*8*(1+r()))%(W+200))-100,y=H*.08+r()*H*.35;cx.beginPath();cx.ellipse(x,y,50+r()*40,14+r()*6,0,0,7);cx.ellipse(x+30,y-8,34,14,0,0,7);cx.fill()}
+  if(p.wet||p.snow){cx.strokeStyle=p.snow?'rgba(255,255,255,.8)':'rgba(40,60,90,.45)';cx.lineWidth=p.snow?3:1.2;for(let i=0;i<120;i++){const x=(r()*W+now*(p.snow?20:60))%W,y=(r()*H+now*(p.snow?40:500))%H;cx.beginPath();cx.moveTo(x,y);cx.lineTo(x-(p.snow?0:3),y+(p.snow?1:12));cx.stroke()}}
+  if(p.isDay)houses('#6e7b6a','#cfd8d6');
+  // card
+  const local=new Date(Date.now()+p.off*1000).toLocaleTimeString('en-US',{hour:'numeric',minute:'2-digit',timeZone:'UTC'});
+  const c=p.cur;const wxText=c?`${Math.round(c.temperature_2m)}°F · ${wxWord(c.weather_code)}`:'weather unavailable';
+  const bw=Math.min(W-32,360),bx=W/2-bw/2,by=horizonY()-150;cx.fillStyle='#fbf8f2';cx.strokeStyle=INK;cx.lineWidth=2;cx.fillRect(bx,by,bw,76);cx.strokeRect(bx,by,bw,76);
+  cx.fillStyle=INK;cx.textAlign='left';cx.font='italic 22px Georgia, serif';cx.fillText('Right now on '+p.geo.name,bx+16,by+32,bw-32);
+  cx.font='14px ui-monospace, Menlo, monospace';cx.fillText(local+' · '+wxText,bx+16,by+58,bw-32);cx.globalAlpha=1;
+}
+function wxWord(c){if(c===0)return'clear';if(c<=2)return'a few clouds';if(c===3)return'overcast';if(c<=48)return'fog';if(c<=57)return'drizzle';if(c<=67)return'rain';if(c<=77)return'snow';if(c<=82)return'showers';if(c<=86)return'snow showers';return'thunderstorms'}
+function idleDraw(){document.body.classList.remove('dark');const t=performance.now()/1000;cx.strokeStyle=INK;cx.globalAlpha=.12;cx.lineWidth=1;
+  for(let i=0;i<5;i++){const y=H*.5+(i-2)*22;cx.beginPath();for(let x=0;x<=W;x+=20)cx.lineTo(x,y+Math.sin(x/90+t*.6+i)*(reduce?0:6));cx.stroke()}cx.globalAlpha=1}
+requestAnimationFrame(draw);
+
+/* ---------- flow ---------- */
+let last=null;
+const show=id=>['start','loading','end'].forEach(k=>$('#'+k).hidden=k!==id);
+const say=t=>$('#status').textContent=t;
+$('#form').addEventListener('submit',async e=>{
+  e.preventDefault();$('#err').textContent='';
+  const street=$('#street').value.trim(),year=parseInt($('#year').value,10),thisYear=new Date().getFullYear();
+  if(!(year>=1900&&year<=thisYear)){$('#err').textContent='Pick a year between 1900 and '+thisYear+'.';return}
+  initAudio();AC.resume(); // must start inside the click
+  show('loading');say('Finding '+street.split(',')[0]+'…');
+  try{
+    const g=await geocode(street);
+    if(!g){show('start');$('#err').textContent='Couldn’t find that street. Try adding the town, state or country.';return}
+    say('Reading the streets around it…');
+    let geo=null;try{geo=buildGeo(await streets(g.lat,g.lon),g.lat,g.lon,g.road||street.split(',')[0])}catch(x){}
+    if(!geo)geo=fakeGeo(g.road||street.split(',')[0],hash(street));
+    say('Looking up the sky there…');
+    let wx=null;try{wx=await weather(g.lat,g.lon)}catch(x){}
+    last=compose({geo,lat:g.lat,lon:g.lon,year,wx,street});
+    begin();
+  }catch(x){show('start');$('#err').textContent='Something didn’t load ('+(x.message||'network')+'). Try again in a moment.'}
+});
+function begin(){show(null);$('#stop').hidden=false;play(last)}
+function finish(){$('#stop').hidden=true;$('#endTitle').textContent=last.geo.name+', as a song';
+  $('#endText').textContent=`In ${last.modeName}, at ${last.tempo} beats a minute, ${last.vis.length} stars from ${last.year}, and ${last.cur?wxWord(last.cur.weather_code):'the sky'} right now.`;show('end')}
+$('#again').onclick=()=>{initAudio();AC.resume();begin()};
+$('#another').onclick=()=>{P=null;show('start');$('#street').focus()};
+$('#stop').onclick=()=>{clearInterval(sched);P=null;if(AC){AC.close();AC=null}$('#stop').hidden=true;show('start')};
+}
+</script>
+</body>
+</html>
